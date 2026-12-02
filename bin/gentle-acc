@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# gentle-acc: pick which account (agent home) gentle-shell runs with.
+# Each account is a separate pi agent home with its own auth.json.
+set -euo pipefail
+
+ROOT="${HOME}/.gentle-shell"
+HOMES="${ROOT}/homes"
+DEFAULT_HOME="${ROOT}/agent"
+DEFAULT_FILE="${ROOT}/acc-default"
+ROTATION_FILE="${ROOT}/acc-rotation"
+ROTATE_EXT="${XDG_DATA_HOME:-${HOME}/.local/share}/gentle-acc/rotate.ts"
+BACKUPS="${HOME}/backups"
+# Entries shared with the default home through symlinks, so they are configured once.
+SHARED=(skills agents chains sessions mcp.json)
+
+usage() {
+  cat <<'EOF'
+gentle-acc - run gentle-shell with one of several accounts (API keys / sign-ins)
+
+Usage:
+  gentle-acc                         Launch the chosen default account
+  gentle-acc <name> [args...]        Launch gentle-shell with that account's home;
+                                     args are passed to gentle-shell verbatim,
+                                     e.g. gentle-acc work -- --continue
+  gentle-acc list                    List accounts and the providers they are signed in to
+  gentle-acc add <name>              Create and provision a new account home
+  gentle-acc rm <name>               Move an account home to ~/backups (never deletes)
+  gentle-acc default [args...]       Launch the regular ~/.gentle-shell/agent home
+  gentle-acc default <name>          Make <name> the account used by plain `gentle-acc`
+                                     (the current choice is marked * in `list`)
+  gentle-acc rotate <a,b,...>        Set the automatic rotation order (2+ accounts)
+  gentle-acc rotate                  Show the rotation order
+  gentle-acc auto [args...]          Launch the first account in the rotation order and
+                                     switch to the next one when a provider answers with
+                                     a rate limit or quota error (429), e.g.
+                                     gentle-acc auto -- --continue
+  gentle-acc help                    Show this help
+
+Accounts:
+  default    The regular isolated home, ~/.gentle-shell/agent
+  <name>     ~/.gentle-shell/homes/<name>
+
+Each account keeps its own auth.json and mcp-auth.json. skills, agents, chains,
+sessions and mcp.json are symlinked to the default home, so skills and MCP servers
+are configured once and sessions can be resumed from any account. settings.json is
+copied once from the default home and then stays per account.
+
+Rotation (gentle-acc auto) loads the gentle-acc-rotate pi extension. On a rate
+limit it puts the account on cooldown (the provider's retry-after, else
+GENTLE_ACC_COOLDOWN_SECS, default 600) and pi's automatic retry continues with
+the next account that is signed in to that provider. Credentials are only read
+in memory; nothing is written to the other homes. Expired OAuth sign-ins are
+skipped until that account is launched once to refresh them. When every account
+is limited, pi's normal error is shown with the earliest reset time.
+
+Sign in to a new account: run `gentle-acc <name>`, then `/login` inside pi and pick
+the provider (API key or OAuth). The credential is saved to that account only.
+EOF
+}
+
+die() { echo "gentle-acc: $*" >&2; exit 1; }
+
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || return 1
+  case "$1" in list|ls|add|rm|default|help|homes|rotate|auto) return 1 ;; esac
+}
+
+home_of() {
+  if [[ "$1" == default ]]; then
+    echo "$DEFAULT_HOME"
+  else
+    valid_name "$1" || die "invalid account name: $1"
+    echo "${HOMES}/$1"
+  fi
+}
+
+require_account() {
+  local dir
+  dir="$(home_of "$1")"
+  [[ -d "$dir" ]] || die "unknown account: $1 (see: gentle-acc list)"
+}
+
+providers_of() {
+  # Prints provider names only; credential values are never read out.
+  python3 - "$1/auth.json" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+    print(",".join(sorted(data)) if isinstance(data, dict) and data else "-")
+except FileNotFoundError:
+    print("-")
+except Exception:
+    print("(unreadable auth.json)")
+PY
+}
+
+cmd_list() {
+  local current names=(default) n
+  current="$(cat "$DEFAULT_FILE" 2>/dev/null || echo default)"
+  if [[ -d "$HOMES" ]]; then
+    for n in "$HOMES"/*/; do
+      [[ -d "$n" ]] && names+=("$(basename "$n")")
+    done
+  fi
+  printf '%-2s %-16s %-28s %s\n' "" ACCOUNT PROVIDERS HOME
+  for n in "${names[@]}"; do
+    local dir mark=""
+    dir="$(home_of "$n")"
+    [[ "$n" == "$current" ]] && mark="*"
+    if [[ -d "$dir" ]]; then
+      printf '%-2s %-16s %-28s %s\n' "$mark" "$n" "$(providers_of "$dir")" "$dir"
+    else
+      printf '%-2s %-16s %-28s %s\n' "$mark" "$n" "(missing)" "$dir"
+    fi
+  done
+}
+
+cmd_add() {
+  local name="${1:-}" dir entry
+  [[ -n "$name" ]] || die "usage: gentle-acc add <name>"
+  [[ "$name" != default ]] || die "'default' is the existing ~/.gentle-shell/agent home"
+  dir="$(home_of "$name")"
+  [[ ! -e "$dir" ]] || die "account already exists: $name ($dir)"
+  mkdir -p "$HOMES"
+  chmod 700 "$ROOT" "$HOMES" 2>/dev/null || true
+  # Created empty so gentle-shell treats it as a fresh home it owns.
+  mkdir -m 700 "$dir"
+  gentle-shell --home "$dir" setup ||
+    die "setup failed; retry with: gentle-shell --home $dir setup (or gentle-acc rm $name)"
+  chmod 700 "$dir"
+  if [[ -d "$DEFAULT_HOME" ]]; then
+    for entry in "${SHARED[@]}"; do
+      if [[ -e "$DEFAULT_HOME/$entry" && ! -e "$dir/$entry" && ! -L "$dir/$entry" ]]; then
+        ln -s "$DEFAULT_HOME/$entry" "$dir/$entry"
+      fi
+    done
+    if [[ -f "$DEFAULT_HOME/settings.json" && ! -e "$dir/settings.json" ]]; then
+      cp -p "$DEFAULT_HOME/settings.json" "$dir/settings.json"
+    fi
+  fi
+  echo
+  echo "Account '$name' created at $dir"
+  echo "Sign in: run 'gentle-acc $name', then '/login' in pi and choose the provider."
+}
+
+cmd_rm() {
+  local name="${1:-}" dir dest
+  [[ -n "$name" ]] || die "usage: gentle-acc rm <name>"
+  [[ "$name" != default ]] || die "refusing to remove the default home"
+  require_account "$name"
+  dir="$(home_of "$name")"
+  mkdir -p "$BACKUPS"
+  dest="${BACKUPS}/gentle-acc-${name}-$(date +%Y%m%d-%H%M%S)"
+  mv "$dir" "$dest"
+  if [[ "$(cat "$DEFAULT_FILE" 2>/dev/null)" == "$name" ]]; then
+    rm -f "$DEFAULT_FILE"
+  fi
+  echo "Moved account '$name' to $dest"
+}
+
+cmd_default() {
+  local name="${1:-}"
+  if [[ -z "$name" || "$name" == -* ]]; then
+    launch default "$@"
+  fi
+  require_account "$name"
+  mkdir -p "$ROOT"
+  echo "$name" >"$DEFAULT_FILE"
+  echo "Default account: $name"
+}
+
+read_rotation() {
+  [[ -s "$ROTATION_FILE" ]] || die "no rotation order set (see: gentle-acc rotate <a,b,...>)"
+  local IFS=,
+  read -r -a ROTATION <"$ROTATION_FILE"
+}
+
+cmd_rotate() {
+  local spec="${1:-}" names n seen=","
+  if [[ -z "$spec" ]]; then
+    if [[ -s "$ROTATION_FILE" ]]; then cat "$ROTATION_FILE"; else echo "(not set)"; fi
+    return
+  fi
+  [[ $# -eq 1 ]] || die "usage: gentle-acc rotate <a,b,...>"
+  IFS=, read -r -a names <<<"$spec"
+  [[ ${#names[@]} -ge 2 ]] || die "rotation needs at least two accounts"
+  for n in "${names[@]}"; do
+    [[ -n "$n" ]] || die "empty account name in: $spec"
+    require_account "$n"
+    [[ "$seen" != *",$n,"* ]] || die "duplicate account: $n"
+    seen+="$n,"
+  done
+  mkdir -p "$ROOT"
+  (IFS=,; echo "${names[*]}") >"$ROTATION_FILE"
+  echo "Rotation order: $(cat "$ROTATION_FILE")"
+}
+
+cmd_auto() {
+  local n homes=""
+  read_rotation
+  [[ -f "$ROTATE_EXT" ]] || die "rotation extension not found: $ROTATE_EXT"
+  for n in "${ROTATION[@]}"; do
+    require_account "$n"
+    homes+="$n=$(home_of "$n")"$'\n'
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  export GENTLE_ACC_ROTATION_HOMES="$homes" GENTLE_ACC_ACCOUNT="${ROTATION[0]}"
+  launch "${ROTATION[0]}" -- -e "$ROTATE_EXT" "$@"
+}
+
+launch() {
+  local name="$1"
+  shift
+  require_account "$name"
+  if [[ "$name" == default ]]; then
+    exec gentle-shell --isolated "$@"
+  fi
+  exec gentle-shell --home "$(home_of "$name")" "$@"
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    launch "$(cat "$DEFAULT_FILE" 2>/dev/null || echo default)"
+  fi
+  case "$1" in
+    -h|--help|help) usage ;;
+    list|ls) cmd_list ;;
+    add) shift; cmd_add "$@" ;;
+    rm) shift; cmd_rm "$@" ;;
+    default) shift; cmd_default "$@" ;;
+    rotate) shift; cmd_rotate "$@" ;;
+    auto) shift; cmd_auto "$@" ;;
+    -*) die "unknown option: $1 (see: gentle-acc help)" ;;
+    *) launch "$@" ;;
+  esac
+}
+
+main "$@"
